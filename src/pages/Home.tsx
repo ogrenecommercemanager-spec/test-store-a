@@ -11,8 +11,6 @@ export default function Home() {
                 <p>{storefront.tagline}</p>
             </header>
 
-            <p>This is an unwanted p tag that will be removed</p>
-
             <section className="hero">
                 <h2>Handcrafter Candles</h2>
                 <p>Discover our collection of small-batch candles.</p>
