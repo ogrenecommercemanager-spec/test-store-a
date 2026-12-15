@@ -1,63 +1,210 @@
-
 name: Storefront Preview
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      initialize:
+        description: Establish first managed release on an existing demo preview
+        type: boolean
+        default: false
+      fail_health:
+        description: Publish an unhealthy Store A candidate to exercise rollback
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: staging-storefront
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Storefront
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.repository == 'ogrenecommercemanager-spec/test-store-a' ||
+       github.repository == 'ogrenecommercemanager-spec/test-store-b') &&
+      (!inputs.fail_health ||
+       (!inputs.initialize && github.repository == 'ogrenecommercemanager-spec/test-store-a'))
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: read
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
         with:
-          node-version: "22"
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
           cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Check TypeScript
-        run: npx tsc -b
-
-      - name: Build
+      - run: npm ci
+      - run: npm run build
         env:
           VITE_COMMIT_SHA: ${{ github.sha }}
           VITE_BASE_PATH: /${{ github.event.repository.name }}/
-        run: npm run build
+      - name: Record release and asset hashes
+        env:
+          FAIL_HEALTH: ${{ inputs.fail_health }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
 
-      - name: Configure Pages
-        uses: actions/configure-pages@v5
-
-      - name: Upload build
-        uses: actions/upload-pages-artifact@v4
+          root = Path("dist")
+          assert (root / "index.html").is_file()
+          assets = {
+              path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in sorted(root.rglob("*")) if path.is_file()
+          }
+          release = {
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "healthy": os.environ["FAIL_HEALTH"] == "false",
+              "assets": assets,
+          }
+          (root / "release.json").write_text(json.dumps(release, sort_keys=True) + "\n")
+          PY
+      - uses: actions/upload-artifact@v4
         with:
-          path: ./dist
+          name: storefront-${{ github.run_attempt }}
+          path: dist
+          if-no-files-found: error
+          retention-days: 90
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: dist
 
   deploy:
-    name: Deploy Storefront
     needs: build
     runs-on: ubuntu-latest
-
     permissions:
+      actions: read
       pages: write
       id-token: write
-
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-
+      url: ${{ steps.candidate.outputs.page_url }}
+    env:
+      SITE: https://ogrenecommercemanager-spec.github.io/${{ github.event.repository.name }}/
     steps:
-      - name: Deploy to Pages
-        id: deployment
+      - name: Prepare live release verification
+        run: |
+          cat > "$RUNNER_TEMP/check-release.py" <<'PY'
+          import hashlib, json, os, sys, time
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          def fetch(path):
+              url = os.environ["SITE"] + quote(path) + "?verify=" + str(time.time_ns())
+              with urlopen(Request(url, headers={"Cache-Control": "no-cache"}), timeout=10) as response:
+                  return response.read()
+
+          def verify(expected=None):
+              raw = fetch("release.json")
+              if expected is not None and raw != expected:
+                  raise ValueError("Live release differs from expected release")
+              release = json.loads(raw)
+              if release["repository"] != os.environ["GITHUB_REPOSITORY"] or release["healthy"] is not True:
+                  raise ValueError("Unexpected repository or unhealthy release")
+              if "index.html" not in release["assets"]:
+                  raise ValueError("Release lacks index.html")
+              for name, digest in release["assets"].items():
+                  if hashlib.sha256(fetch(name)).hexdigest() != digest:
+                      raise ValueError(f"Live asset digest mismatch for {name}")
+              return raw
+
+          if sys.argv[1] == "snapshot":
+              sys.stdout.buffer.write(verify())
+          else:
+              expected = open(sys.argv[2], "rb").read()
+              for attempt in range(12):
+                  try:
+                      verify(expected)
+                      break
+                  except (OSError, ValueError) as error:
+                      print(error, file=sys.stderr)
+                      if attempt == 11:
+                          raise
+                      time.sleep(5)
+          PY
+      - name: Ensure initialization does not replace a managed release
+        if: inputs.initialize
+        run: |
+          status=$(curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' "${SITE}release.json")
+          test "$status" = 404
+      - name: Snapshot and identify the live rollback release
+        id: previous
+        if: ${{ !inputs.initialize }}
+        run: |
+          python3 "$RUNNER_TEMP/check-release.py" snapshot > previous.json
+          jq -er '.run_id | select(test("^[0-9]+$")) | "run_id=" + .' previous.json >> "$GITHUB_OUTPUT"
+          jq -er '.attempt | select(test("^[0-9]+$")) | "artifact=storefront-" + .' previous.json >> "$GITHUB_OUTPUT"
+          jq -r '"Previous release: `" + .commit + "`"' previous.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/download-artifact@v4
+        if: ${{ !inputs.initialize }}
+        with:
+          name: ${{ steps.previous.outputs.artifact }}
+          run-id: ${{ steps.previous.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: previous
+      - name: Verify saved rollback assets
+        if: ${{ !inputs.initialize }}
+        run: |
+          cmp previous.json previous/release.json
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+
+          root = Path("previous")
+          manifest = json.loads((root / "release.json").read_bytes())
+          actual = {
+              path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+              for path in root.rglob("*") if path.is_file() and path != root / "release.json"
+          }
+          assert actual == manifest["assets"], "Rollback asset digest mismatch"
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        if: ${{ !inputs.initialize }}
+        with:
+          name: rollback-${{ github.run_attempt }}
+          path: previous
+      - uses: actions/download-artifact@v4
+        with:
+          name: storefront-${{ github.run_attempt }}
+          path: candidate
+      - name: Publish candidate
+        id: candidate
+        continue-on-error: true
         uses: actions/deploy-pages@v4
+        with:
+          artifact_name: candidate-${{ github.run_attempt }}
+      - name: Check candidate release and served assets
+        id: health
+        if: steps.candidate.outcome == 'success'
+        continue-on-error: true
+        run: python3 "$RUNNER_TEMP/check-release.py" verify candidate/release.json
+      - name: Restore previous artifact
+        id: rollback
+        if: >-
+          !inputs.initialize &&
+          (steps.candidate.outcome == 'failure' || steps.health.outcome == 'failure')
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: rollback-${{ github.run_attempt }}
+      - name: Verify restored release and report failed candidate
+        if: steps.rollback.outcome == 'success'
+        run: |
+          python3 "$RUNNER_TEMP/check-release.py" verify previous.json
+          printf 'Candidate rejected. Previous release and all served asset hashes restored.\n' >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+      - name: Record accepted release
+        if: steps.health.outcome == 'success'
+        run: |
+          jq -r '"Accepted release: `" + .commit + "`"' candidate/release.json >> "$GITHUB_STEP_SUMMARY"
+          sha256sum candidate/release.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Report unsuccessful deployment
+        if: always() && steps.health.outcome != 'success' && steps.rollback.outcome != 'success'
+        run: exit 1
