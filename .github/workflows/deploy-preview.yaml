@@ -51,7 +51,11 @@ jobs:
           from pathlib import Path
 
           root = Path("dist")
-          assert (root / "index.html").is_file()
+          index = root / "index.html"
+          assert index.is_file()
+          if os.environ["FAIL_HEALTH"] == "true":
+              with index.open("ab") as page:
+                  page.write(b"\n<!-- intentionally unhealthy staging candidate -->\n")
           assets = {
               path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
               for path in sorted(root.rglob("*")) if path.is_file()
